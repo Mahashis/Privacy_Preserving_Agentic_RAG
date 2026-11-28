@@ -15,8 +15,10 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_community.vectorstores import Chroma
 from langchain_ollama import OllamaEmbeddings
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_community.retrievers import BM25Retriever
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from itertools import zip_longest
 
 from .trace_capture import get_traces, clear_traces, get_llm_spans
 import openlit
@@ -68,6 +70,10 @@ class AgentState(TypedDict):
     route_local: bool
 
 
+# Global BM25 retriever (built once at startup from ChromaDB documents)
+_bm25_retriever = None
+
+
 def get_vectorstore():
     """Get or create the ChromaDB vector store."""
     embeddings = OllamaEmbeddings(model=config.retrieval_embedding_model)
@@ -75,6 +81,34 @@ def get_vectorstore():
         persist_directory=str(config.chroma_dir),
         embedding_function=embeddings,
     )
+
+
+def get_bm25_retriever():
+    """Build BM25 retriever from all documents in ChromaDB (cached)."""
+    global _bm25_retriever
+    if _bm25_retriever is not None:
+        return _bm25_retriever
+    
+    logger.info("Building BM25 retriever from ChromaDB documents...")
+    vectorstore = get_vectorstore()
+    
+    # Get all documents from ChromaDB
+    all_docs = vectorstore.get(include=["documents", "metadatas"])
+    if not all_docs.get("documents"):
+        logger.warning("No documents found in ChromaDB for BM25")
+        return None
+    
+    # Convert to LangChain Documents
+    from langchain_core.documents import Document
+    documents = [
+        Document(page_content=doc, metadata=meta or {})
+        for doc, meta in zip(all_docs["documents"], all_docs.get("metadatas", [{}] * len(all_docs["documents"])))
+    ]
+    
+    _bm25_retriever = BM25Retriever.from_documents(documents)
+    _bm25_retriever.k = config.expansion_top_k
+    logger.info(f"BM25 retriever built with {len(documents)} documents")
+    return _bm25_retriever
 
 
 def expand_queries_node(state: AgentState) -> AgentState:
@@ -137,27 +171,63 @@ def expand_queries_node(state: AgentState) -> AgentState:
         }
 
 
+def _rrf_fuse(dense_results: list, sparse_results: list, k: int = 60) -> list:
+    """Reciprocal Rank Fusion to combine dense and sparse results."""
+    from collections import defaultdict
+    
+    scores = defaultdict(float)
+    
+    # Dense results
+    for rank, doc in enumerate(dense_results):
+        scores[doc.page_content] += 1.0 / (k + rank + 1)
+    
+    # Sparse (BM25) results
+    for rank, doc in enumerate(sparse_results):
+        scores[doc.page_content] += 1.0 / (k + rank + 1)
+    
+    # Sort by combined score, return top-k
+    sorted_docs = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    return [doc for doc, _ in sorted_docs]
+
+
 def retrieve_node(state: AgentState) -> AgentState:
-    """Retrieve relevant documents using expanded search queries."""
+    """Retrieve relevant documents using hybrid search (ChromaDB + BM25) with RRF,
+    then round-robin interleave across sub-queries."""
     with tracer.start_as_current_span("retrieve"):
         logger.info(f"Retrieving documents for queries: {state['search_queries']}")
         vectorstore = get_vectorstore()
-        # Use k from config
-        retriever = vectorstore.as_retriever(search_kwargs={"k": config.expansion_top_k})
+        dense_retriever = vectorstore.as_retriever(search_kwargs={"k": config.expansion_top_k})
+        bm25_retriever = get_bm25_retriever()
         
+        # Collect fused results per sub-query
+        per_query_results = []
+        
+        for query in state["search_queries"]:
+            # Dense (semantic) retrieval
+            dense_docs = dense_retriever.invoke(query)
+            logger.debug(f"Query '{query}' dense returned {len(dense_docs)} docs")
+            
+            # Sparse (BM25) retrieval
+            sparse_docs = []
+            if bm25_retriever:
+                sparse_docs = bm25_retriever.invoke(query)
+                logger.debug(f"Query '{query}' BM25 returned {len(sparse_docs)} docs")
+            
+            # Fuse with RRF per query
+            fused_docs = _rrf_fuse(dense_docs, sparse_docs)
+            per_query_results.append(fused_docs)
+        
+        # Round-robin interleave across sub-queries (zip_longest)
         all_docs = []
         seen_content = set()
         
-        for query in state["search_queries"]:
-            docs = retriever.invoke(query)
-            logger.debug(f"Query '{query}' returned {len(docs)} docs")
-            for doc in docs:
-                # Deduplicate by content
-                if doc.page_content not in seen_content:
-                    seen_content.add(doc.page_content)
-                    all_docs.append(doc.page_content)
+        for docs_tuple in zip_longest(*per_query_results):
+            for doc_content in docs_tuple:
+                if doc_content and doc_content not in seen_content:
+                    seen_content.add(doc_content)
+                    all_docs.append(doc_content)
         
-        logger.info(f"Total unique docs retrieved: {len(all_docs)}")
+        logger.info(f"Total unique docs retrieved (hybrid RRF + round-robin): {len(all_docs)}")
         return {
             **state,
             "retrieved_docs": all_docs,
