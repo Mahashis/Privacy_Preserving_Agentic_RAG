@@ -18,6 +18,12 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
+import openlit
+from opentelemetry import trace
+
+openlit.init()
+tracer = trace.get_tracer(__name__)
+
 # Load environment variables from .env file
 load_dotenv()
 
@@ -66,275 +72,280 @@ def get_vectorstore():
 
 def expand_queries_node(state: AgentState) -> AgentState:
     """Expand complex question into 2-3 focused search queries using local LLM."""
-    logger.info(f"Expanding query: {state['question']}")
-    local_llm = OllamaLLM(model=config.local_llm_model)
-    
-    prompt = ChatPromptTemplate.from_template(QUERY_EXPANSION_PROMPT)
-    chain = prompt | local_llm
-    
-    result = chain.invoke({"question": state["question"]})
-    logger.debug(f"Query expansion raw result: {result}")
-    
-    # Parse expanded queries - LLM may return array directly or object with "queries" key
-    import json
-    if isinstance(result, str):
-        # Try to find JSON in the response
-        text = result.strip()
-        start = text.find('[')
-        end = text.rfind(']')
-        if start != -1 and end != -1 and end > start:
-            try:
-                parsed = json.loads(text[start:end+1])
-            except json.JSONDecodeError:
-                parsed = {}
+    with tracer.start_as_current_span("expand_queries"):
+        logger.info(f"Expanding query: {state['question']}")
+        local_llm = OllamaLLM(model=config.local_llm_model)
+        
+        prompt = ChatPromptTemplate.from_template(QUERY_EXPANSION_PROMPT)
+        chain = prompt | local_llm
+        
+        result = chain.invoke({"question": state["question"]})
+        logger.debug(f"Query expansion raw result: {result}")
+        
+        # Parse expanded queries - LLM may return array directly or object with "queries" key
+        import json
+        if isinstance(result, str):
+            # Try to find JSON in the response
+            text = result.strip()
+            start = text.find('[')
+            end = text.rfind(']')
+            if start != -1 and end != -1 and end > start:
+                try:
+                    parsed = json.loads(text[start:end+1])
+                except json.JSONDecodeError:
+                    parsed = {}
+            else:
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError:
+                    parsed = {}
         else:
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError:
-                parsed = {}
-    else:
-        parsed = result
-    
-    # Handle both formats: direct array or {"queries": [...]}
-    if isinstance(parsed, dict) and "queries" in parsed:
-        search_queries = parsed["queries"]
-    elif isinstance(parsed, list):
-        search_queries = parsed
-    else:
-        search_queries = []
-    
-    # Handle case where queries are objects with "query" key instead of strings
-    cleaned_queries = []
-    for q in search_queries:
-        if isinstance(q, dict) and "query" in q:
-            cleaned_queries.append(q["query"])
-        elif isinstance(q, str):
-            cleaned_queries.append(q)
-    search_queries = cleaned_queries
-    logger.info(f"Expanded queries: {search_queries}")
-    
-    # Fallback: if expansion fails, use original question
-    if not search_queries or not isinstance(search_queries, list):
-        search_queries = [state["question"]]
-    
-    return {
-        **state,
-        "search_queries": search_queries,
-    }
+            parsed = result
+        
+        # Handle both formats: direct array or {"queries": [...]}
+        if isinstance(parsed, dict) and "queries" in parsed:
+            search_queries = parsed["queries"]
+        elif isinstance(parsed, list):
+            search_queries = parsed
+        else:
+            search_queries = []
+        
+        # Handle case where queries are objects with "query" key instead of strings
+        cleaned_queries = []
+        for q in search_queries:
+            if isinstance(q, dict) and "query" in q:
+                cleaned_queries.append(q["query"])
+            elif isinstance(q, str):
+                cleaned_queries.append(q)
+        search_queries = cleaned_queries
+        logger.info(f"Expanded queries: {search_queries}")
+        
+        # Fallback: if expansion fails, use original question
+        if not search_queries or not isinstance(search_queries, list):
+            search_queries = [state["question"]]
+        
+        return {
+            **state,
+            "search_queries": search_queries,
+        }
 
 
 def retrieve_node(state: AgentState) -> AgentState:
     """Retrieve relevant documents using expanded search queries."""
-    logger.info(f"Retrieving documents for queries: {state['search_queries']}")
-    vectorstore = get_vectorstore()
-    # Use k from config
-    retriever = vectorstore.as_retriever(search_kwargs={"k": config.expansion_top_k})
-    
-    all_docs = []
-    seen_content = set()
-    
-    for query in state["search_queries"]:
-        docs = retriever.invoke(query)
-        logger.debug(f"Query '{query}' returned {len(docs)} docs")
-        for doc in docs:
-            # Deduplicate by content
-            if doc.page_content not in seen_content:
-                seen_content.add(doc.page_content)
-                all_docs.append(doc.page_content)
-    
-    logger.info(f"Total unique docs retrieved: {len(all_docs)}")
-    return {
-        **state,
-        "retrieved_docs": all_docs,
-    }
+    with tracer.start_as_current_span("retrieve"):
+        logger.info(f"Retrieving documents for queries: {state['search_queries']}")
+        vectorstore = get_vectorstore()
+        # Use k from config
+        retriever = vectorstore.as_retriever(search_kwargs={"k": config.expansion_top_k})
+        
+        all_docs = []
+        seen_content = set()
+        
+        for query in state["search_queries"]:
+            docs = retriever.invoke(query)
+            logger.debug(f"Query '{query}' returned {len(docs)} docs")
+            for doc in docs:
+                # Deduplicate by content
+                if doc.page_content not in seen_content:
+                    seen_content.add(doc.page_content)
+                    all_docs.append(doc.page_content)
+        
+        logger.info(f"Total unique docs retrieved: {len(all_docs)}")
+        return {
+            **state,
+            "retrieved_docs": all_docs,
+        }
 
 
 def mask_pii_node(state: AgentState) -> AgentState:
     """Extract PII using local LLM, then deterministically mask with Python."""
-    # Don't use format="json" - it causes the model to output object format
-    # Instead, prompt explicitly asks for JSON array
-    logger.info(f"Masking PII for {len(state['retrieved_docs'])} docs")
-    local_llm = OllamaLLM(model=config.local_llm_model)
-    
-    # Combine retrieved docs
-    context = "\n\n".join(state["retrieved_docs"])
-    
-    # Build entity types list from config for prompt
-    entity_types = config.pii_entity_types
-    entity_types_str = ", ".join(entity_types)
-    
-    # Use config for token format
-    token_format = config.pii_token_format  # e.g., "[{TYPE}_{N}]"
-    
-    prompt = ChatPromptTemplate.from_template(PII_EXTRACTION_PROMPT)
-    chain = prompt | local_llm
-    
-    result = chain.invoke({
-        "context": context,
-        "entity_types": entity_types_str,
-    })
-    logger.debug(f"PII extraction raw result: {result[:500] if isinstance(result, str) else result}")
-    
-    # Parse JSON array of objects with "value" and "type"
-    pii_list = []
-    import json
-    if isinstance(result, str):
-        text = result.strip()
-        # Try to find JSON array in the response
-        start = text.find('[')
-        end = text.rfind(']')
-        if start != -1 and end != -1 and end > start:
-            json_text = text[start:end+1]
-            try:
-                parsed = json.loads(json_text)
-                if isinstance(parsed, list):
-                    for item in parsed:
-                        if isinstance(item, dict) and "value" in item and "type" in item:
-                            value = item["value"].strip() if isinstance(item["value"], str) else str(item["value"]).strip()
-                            ptype = item["type"].strip().upper() if isinstance(item["type"], str) else str(item["type"]).strip().upper()
-                            # Validate type is in configured entity types
-                            if value and ptype and ptype in entity_types:
-                                pii_list.append({"value": value, "type": ptype})
-            except json.JSONDecodeError:
-                pass
-    else:
-        # Already parsed list
-        if isinstance(result, list):
-            for item in result:
-                if isinstance(item, dict) and "value" in item and "type" in item:
-                    value = item["value"].strip() if isinstance(item["value"], str) else str(item["value"]).strip()
-                    ptype = item["type"].strip().upper() if isinstance(item["type"], str) else str(item["type"]).strip().upper()
-                    if value and ptype and ptype in entity_types:
-                        pii_list.append({"value": value, "type": ptype})
-    
-    # Deduplicate by value (keep first occurrence with its type)
-    seen = set()
-    normalized_pii = []
-    for pii in pii_list:
-        value = pii["value"]
-        if value not in seen:
-            seen.add(value)
-            normalized_pii.append(pii)
-    
-    logger.info(f"PII detected: {len(normalized_pii)} entities")
-    for pii in normalized_pii:
-        logger.debug(f"  {pii['type']}: {pii['value']}")
-    
-    # Deterministically assign placeholders and build mapping
-    pii_map = {}
-    type_counters = {}
-    masked_context = context
-    
-    for pii in normalized_pii:
-        value = pii["value"]
-        ptype = pii["type"]
+    with tracer.start_as_current_span("mask_pii"):
+        # Don't use format="json" - it causes the model to output object format
+        # Instead, prompt explicitly asks for JSON array
+        logger.info(f"Masking PII for {len(state['retrieved_docs'])} docs")
+        local_llm = OllamaLLM(model=config.local_llm_model)
         
-        # Increment counter for this type
-        type_counters[ptype] = type_counters.get(ptype, 0) + 1
+        # Combine retrieved docs
+        context = "\n\n".join(state["retrieved_docs"])
         
-        # Build token using config format
-        token = token_format.format(TYPE=ptype, N=type_counters[ptype])
+        # Build entity types list from config for prompt
+        entity_types = config.pii_entity_types
+        entity_types_str = ", ".join(entity_types)
         
-        # Map token to original value
-        pii_map[token] = value
+        # Use config for token format
+        token_format = config.pii_token_format  # e.g., "[{TYPE}_{N}]"
         
-        # Replace all occurrences of this value in context
-        masked_context = masked_context.replace(value, token)
-    
-    return {
-        **state,
-        "masked_context": masked_context,
-        "pii_map": pii_map,
-    }
+        prompt = ChatPromptTemplate.from_template(PII_EXTRACTION_PROMPT)
+        chain = prompt | local_llm
+        
+        result = chain.invoke({
+            "context": context,
+            "entity_types": entity_types_str,
+        })
+        logger.debug(f"PII extraction raw result: {result[:500] if isinstance(result, str) else result}")
+        
+        # Parse JSON array of objects with "value" and "type"
+        pii_list = []
+        import json
+        if isinstance(result, str):
+            text = result.strip()
+            # Try to find JSON array in the response
+            start = text.find('[')
+            end = text.rfind(']')
+            if start != -1 and end != -1 and end > start:
+                json_text = text[start:end+1]
+                try:
+                    parsed = json.loads(json_text)
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if isinstance(item, dict) and "value" in item and "type" in item:
+                                value = item["value"].strip() if isinstance(item["value"], str) else str(item["value"]).strip()
+                                ptype = item["type"].strip().upper() if isinstance(item["type"], str) else str(item["type"]).strip().upper()
+                                # Validate type is in configured entity types
+                                if value and ptype and ptype in entity_types:
+                                    pii_list.append({"value": value, "type": ptype})
+                except json.JSONDecodeError:
+                    pass
+        else:
+            # Already parsed list
+            if isinstance(result, list):
+                for item in result:
+                    if isinstance(item, dict) and "value" in item and "type" in item:
+                        value = item["value"].strip() if isinstance(item["value"], str) else str(item["value"]).strip()
+                        ptype = item["type"].strip().upper() if isinstance(item["type"], str) else str(item["type"]).strip().upper()
+                        if value and ptype and ptype in entity_types:
+                            pii_list.append({"value": value, "type": ptype})
+        
+        # Deduplicate by value (keep first occurrence with its type)
+        seen = set()
+        normalized_pii = []
+        for pii in pii_list:
+            value = pii["value"]
+            if value not in seen:
+                seen.add(value)
+                normalized_pii.append(pii)
+        
+        logger.info(f"PII detected: {len(normalized_pii)} entities")
+        for pii in normalized_pii:
+            logger.debug(f"  {pii['type']}: {pii['value']}")
+        
+        # Deterministically assign placeholders and build mapping
+        pii_map = {}
+        type_counters = {}
+        masked_context = context
+        
+        for pii in normalized_pii:
+            value = pii["value"]
+            ptype = pii["type"]
+            
+            # Increment counter for this type
+            type_counters[ptype] = type_counters.get(ptype, 0) + 1
+            
+            # Build token using config format
+            token = token_format.format(TYPE=ptype, N=type_counters[ptype])
+            
+            # Map token to original value
+            pii_map[token] = value
+            
+            # Replace all occurrences of this value in context
+            masked_context = masked_context.replace(value, token)
+        
+        return {
+            **state,
+            "masked_context": masked_context,
+            "pii_map": pii_map,
+        }
 
 
 def cloud_synthesis_node(state: AgentState) -> AgentState:
     """Send masked context to cloud LLM for answer synthesis."""
-    logger.info("Synthesizing answer with cloud LLM")
-    # Use cloud provider priority from config
-    cloud_provider = None
-    cloud_llm = None
-    
-    for provider in config.cloud_provider_priority:
-        provider_config = config.get(f"cloud_providers.{provider}", {})
-        api_key_env = provider_config.get("api_key_env")
+    with tracer.start_as_current_span("cloud_synthesis"):
+        logger.info("Synthesizing answer with cloud LLM")
+        # Use cloud provider priority from config
+        cloud_provider = None
+        cloud_llm = None
         
-        if api_key_env and os.getenv(api_key_env):
-            cloud_provider = provider
+        for provider in config.cloud_provider_priority:
+            provider_config = config.get(f"cloud_providers.{provider}", {})
+            api_key_env = provider_config.get("api_key_env")
             
-            if provider == "gemini":
-                cloud_llm = ChatGoogleGenerativeAI(
-                    model=provider_config.get("model"),
-                    google_api_key=os.getenv(api_key_env),
-                    temperature=provider_config.get("temperature", 0),
-                )
-            elif provider in ["nvidia", "openai"]:
-                from langchain_openai import ChatOpenAI
-                cloud_llm = ChatOpenAI(
-                    model=provider_config.get("model"),
-                    api_key=os.getenv(api_key_env),
-                    base_url=provider_config.get("base_url"),
-                    temperature=provider_config.get("temperature", 0),
-                )
-            break
-    
-    if cloud_llm is None:
-        raise RuntimeError("No cloud API key found. Configure one of: " + ", ".join(
-            config.get(f"cloud_providers.{p}.api_key_env") for p in config.cloud_provider_priority
-        ))
-    
-    logger.info(f"Using cloud provider: {cloud_provider}")
-    prompt = ChatPromptTemplate.from_template(CLOUD_SYNTHESIS_PROMPT)
-    chain = prompt | cloud_llm
-    
-    result = chain.invoke({
-        "question": state["question"],
-        "masked_context": state["masked_context"],
-    })
-    
-    # Handle different response types (string vs AIMessage)
-    if isinstance(result, str):
-        cloud_answer = result
-    else:
-        cloud_answer = result.content
-    
-    logger.info(f"Cloud answer received ({len(cloud_answer)} chars)")
-    return {
-        **state,
-        "cloud_answer": cloud_answer,
-    }
+            if api_key_env and os.getenv(api_key_env):
+                cloud_provider = provider
+                
+                if provider == "gemini":
+                    cloud_llm = ChatGoogleGenerativeAI(
+                        model=provider_config.get("model"),
+                        google_api_key=os.getenv(api_key_env),
+                        temperature=provider_config.get("temperature", 0),
+                    )
+                elif provider in ["nvidia", "openai"]:
+                    from langchain_openai import ChatOpenAI
+                    cloud_llm = ChatOpenAI(
+                        model=provider_config.get("model"),
+                        api_key=os.getenv(api_key_env),
+                        base_url=provider_config.get("base_url"),
+                        temperature=provider_config.get("temperature", 0),
+                    )
+                break
+        
+        if cloud_llm is None:
+            raise RuntimeError("No cloud API key found. Configure one of: " + ", ".join(
+                config.get(f"cloud_providers.{p}.api_key_env") for p in config.cloud_provider_priority
+            ))
+        
+        logger.info(f"Using cloud provider: {cloud_provider}")
+        prompt = ChatPromptTemplate.from_template(CLOUD_SYNTHESIS_PROMPT)
+        chain = prompt | cloud_llm
+        
+        result = chain.invoke({
+            "question": state["question"],
+            "masked_context": state["masked_context"],
+        })
+        
+        # Handle different response types (string vs AIMessage)
+        if isinstance(result, str):
+            cloud_answer = result
+        else:
+            cloud_answer = result.content
+        
+        logger.info(f"Cloud answer received ({len(cloud_answer)} chars)")
+        return {
+            **state,
+            "cloud_answer": cloud_answer,
+        }
 
 
 def deanonymize_node(state: AgentState) -> AgentState:
     """Deterministically restore PII tokens in the answer using Python."""
-    logger.info("De-anonymizing answer")
-    masked_answer = state["cloud_answer"]
-    pii_map = state["pii_map"]
-    
-    # Sort tokens by length (longest first) to avoid partial replacements
-    # e.g., replace [PERSON_1] before [PERSON_10]
-    sorted_tokens = sorted(pii_map.keys(), key=len, reverse=True)
-    
-    final_answer = masked_answer
-    for token in sorted_tokens:
-        final_answer = final_answer.replace(token, pii_map[token])
-    
-    logger.info(f"Restored {len(pii_map)} PII tokens")
-    # Build privacy audit info
-    privacy_audit = {
-        "pii_detected": list(pii_map.values()),
-        "tokens_used": list(pii_map.keys()),
-        "masking_model": config.local_llm_model,
-        "cloud_model": config.cloud_llm_model,
-        "search_queries": state.get("search_queries", []),
-        "num_chunks_retrieved": len(state.get("retrieved_docs", [])),
-    }
-    
-    return {
-        **state,
-        "final_answer": final_answer,
-        "privacy_audit": privacy_audit,
-    }
+    with tracer.start_as_current_span("deanonymize"):
+        logger.info("De-anonymizing answer")
+        masked_answer = state["cloud_answer"]
+        pii_map = state["pii_map"]
+        
+        # Sort tokens by length (longest first) to avoid partial replacements
+        # e.g., replace [PERSON_1] before [PERSON_10]
+        sorted_tokens = sorted(pii_map.keys(), key=len, reverse=True)
+        
+        final_answer = masked_answer
+        for token in sorted_tokens:
+            final_answer = final_answer.replace(token, pii_map[token])
+        
+        logger.info(f"Restored {len(pii_map)} PII tokens")
+        # Build privacy audit info
+        privacy_audit = {
+            "pii_detected": list(pii_map.values()),
+            "tokens_used": list(pii_map.keys()),
+            "masking_model": config.local_llm_model,
+            "cloud_model": config.cloud_llm_model,
+            "search_queries": state.get("search_queries", []),
+            "num_chunks_retrieved": len(state.get("retrieved_docs", [])),
+        }
+        
+        return {
+            **state,
+            "final_answer": final_answer,
+            "privacy_audit": privacy_audit,
+        }
 
 
 def build_graph() -> StateGraph:
