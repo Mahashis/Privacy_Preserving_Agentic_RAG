@@ -40,6 +40,10 @@ from .prompts import (
     PII_EXTRACTION_PROMPT,
     CLOUD_SYNTHESIS_PROMPT,
     QUERY_EXPANSION_PROMPT,
+    GRADE_RETRIEVAL_PROMPT,
+    ROUTE_QUERY_PROMPT,
+    REWRITE_QUERY_PROMPT,
+    LOCAL_ANSWER_PROMPT,
 )
 from .config_loader import config
 
@@ -60,6 +64,8 @@ class AgentState(TypedDict):
     cloud_answer: str
     final_answer: str
     privacy_audit: Dict[str, Any]
+    retry_count: int
+    route_local: bool
 
 
 def get_vectorstore():
@@ -349,23 +355,196 @@ def deanonymize_node(state: AgentState) -> AgentState:
         }
 
 
+MAX_RETRIES = 1
+
+
+def grade_retrieval(state: AgentState) -> str:
+    """Grade if retrieved docs are sufficient to answer the question."""
+    with tracer.start_as_current_span("grade_retrieval"):
+        if not state.get("retrieved_docs"):
+            return "rewrite_query"
+        
+        local_llm = OllamaLLM(model=config.local_llm_model)
+        context = "\n\n".join(state["retrieved_docs"])
+        
+        prompt = ChatPromptTemplate.from_template(GRADE_RETRIEVAL_PROMPT)
+        chain = prompt | local_llm
+        
+        result = chain.invoke({"question": state["question"], "context": context})
+        answer = (result if isinstance(result, str) else result.content).strip().lower()
+        
+        logger.info(f"Retrieval grade: {answer}")
+        
+        # Circuit breaker: check retry count
+        retry_count = state.get("retry_count", 0)
+        if answer == "no" and retry_count < MAX_RETRIES:
+            logger.info(f"Retry {retry_count + 1}/{MAX_RETRIES}: rewriting query")
+            return "rewrite_query"
+        elif answer == "no":
+            logger.warning("Max retries reached, proceeding with available context")
+            return "proceed_insufficient"
+        return "proceed"
+
+
+def route_query(state: AgentState) -> str:
+    """Route to local-only or cloud path based on query complexity."""
+    with tracer.start_as_current_span("route_query"):
+        local_llm = OllamaLLM(model=config.local_llm_model)
+        
+        prompt = ChatPromptTemplate.from_template(ROUTE_QUERY_PROMPT)
+        chain = prompt | local_llm
+        
+        result = chain.invoke({"question": state["question"]})
+        decision = (result if isinstance(result, str) else result.content).strip().lower()
+        
+        logger.info(f"Query routing: {decision}")
+        return "local" if decision == "local" else "cloud"
+
+
+def should_deanonymize(state: AgentState) -> str:
+    """Skip de-anonymization if no PII was found (Zero-PII Fast Path)."""
+    if not state.get("pii_map"):
+        logger.info("Zero-PII Fast Path: skipping de-anonymization")
+        return "skip"
+    return "deanonymize"
+
+
+def rewrite_query_node(state: AgentState) -> AgentState:
+    """Rewrite search queries for broader retrieval."""
+    with tracer.start_as_current_span("rewrite_query"):
+        logger.info("Rewriting query for broader search")
+        local_llm = OllamaLLM(model=config.local_llm_model)
+        
+        prompt = ChatPromptTemplate.from_template(REWRITE_QUERY_PROMPT)
+        chain = prompt | local_llm
+        
+        result = chain.invoke({
+            "question": state["question"],
+            "search_queries": state.get("search_queries", []),
+        })
+        
+        import json
+        try:
+            text = (result if isinstance(result, str) else result.content).strip()
+            start = text.find('[')
+            end = text.rfind(']')
+            if start != -1 and end != -1:
+                new_queries = json.loads(text[start:end+1])
+            else:
+                new_queries = [state["question"]]
+        except:
+            new_queries = [state["question"]]
+        
+        return {
+            **state,
+            "search_queries": new_queries,
+            "retry_count": state.get("retry_count", 0) + 1,
+        }
+
+
+def local_answer_node(state: AgentState) -> AgentState:
+    """Answer directly with local LLM (no cloud, no PII masking overhead)."""
+    with tracer.start_as_current_span("local_answer"):
+        logger.info("Local-only path: answering with qwen3:14b")
+        local_llm = OllamaLLM(model=config.local_llm_model)
+        context = "\n\n".join(state.get("retrieved_docs", []))
+        
+        prompt = ChatPromptTemplate.from_template(LOCAL_ANSWER_PROMPT)
+        chain = prompt | local_llm
+        
+        result = chain.invoke({"question": state["question"], "context": context})
+        answer = result if isinstance(result, str) else result.content
+        
+        privacy_audit = {
+            "pii_detected": [],
+            "tokens_used": [],
+            "masking_model": "none",
+            "cloud_model": "local_only",
+            "search_queries": state.get("search_queries", []),
+            "num_chunks_retrieved": len(state.get("retrieved_docs", [])),
+            "route": "local_only",
+        }
+        
+        return {
+            **state,
+            "final_answer": answer,
+            "privacy_audit": privacy_audit,
+        }
+
+
 def build_graph() -> StateGraph:
-    """Build the LangGraph workflow."""
+    """Build the LangGraph workflow with conditional edges."""
     workflow = StateGraph(AgentState)
     
-    # Add nodes
+    # Add nodes (only actual state-updating functions)
     workflow.add_node("expand_queries", expand_queries_node)
     workflow.add_node("retrieve", retrieve_node)
+    workflow.add_node("rewrite_query", rewrite_query_node)
     workflow.add_node("mask_pii", mask_pii_node)
+    workflow.add_node("local_answer", local_answer_node)
     workflow.add_node("cloud_synthesis", cloud_synthesis_node)
     workflow.add_node("deanonymize", deanonymize_node)
+    
+    # Virtual pass-through node for routing decisions
+    def _pass(state: AgentState) -> AgentState:
+        return state
+    
+    workflow.add_node("_route_after_retrieve", _pass)
+    workflow.add_node("_route_after_mask", _pass)
+    
+    # Zero-PII Fast Path helper
+    def _copy_cloud_answer(state: AgentState) -> AgentState:
+        return {**state, "final_answer": state.get("cloud_answer", "")}
+    workflow.add_node("_copy_cloud_answer", _copy_cloud_answer)
     
     # Add edges
     workflow.set_entry_point("expand_queries")
     workflow.add_edge("expand_queries", "retrieve")
-    workflow.add_edge("retrieve", "mask_pii")
-    workflow.add_edge("mask_pii", "cloud_synthesis")
-    workflow.add_edge("cloud_synthesis", "deanonymize")
+    
+    # Retrieval grader with circuit breaker - pure router function
+    workflow.add_conditional_edges(
+        "retrieve",
+        grade_retrieval,
+        {
+            "rewrite_query": "rewrite_query",
+            "proceed": "_route_after_retrieve",
+            "proceed_insufficient": "_route_after_retrieve",
+        }
+    )
+    workflow.add_edge("rewrite_query", "retrieve")  # loop back
+    
+    # Cost router: local vs cloud - pure router function
+    workflow.add_conditional_edges(
+        "_route_after_retrieve",
+        route_query,
+        {
+            "local": "local_answer",
+                "cloud": "mask_pii",  # Go to mask_pii first, then it flows to _route_after_mask
+        }
+    )
+    
+        # After mask_pii, go to cloud_synthesis via _route_after_mask
+    workflow.add_conditional_edges(
+        "_route_after_mask",
+        lambda s: "cloud_synthesis",
+        {
+            "cloud_synthesis": "cloud_synthesis",
+        }
+    )
+    workflow.add_edge("mask_pii", "_route_after_mask")
+    
+    workflow.add_edge("local_answer", END)
+    
+    # Zero-PII Fast Path
+    workflow.add_conditional_edges(
+        "cloud_synthesis",
+        should_deanonymize,
+        {
+            "deanonymize": "deanonymize",
+            "skip": "_copy_cloud_answer",
+        }
+    )
+    workflow.add_edge("_copy_cloud_answer", END)
     workflow.add_edge("deanonymize", END)
     
     return workflow.compile()
@@ -386,6 +565,8 @@ def run_agentic_rag(question: str) -> Dict[str, Any]:
         cloud_answer="",
         final_answer="",
         privacy_audit={},
+        retry_count=0,
+        route_local=False,
     )
     
     result = agent_graph.invoke(initial_state)
