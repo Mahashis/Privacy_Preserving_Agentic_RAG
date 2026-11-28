@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from src.graph import run_agentic_rag
 from src.config_loader import config
+from src.trace_capture import get_llm_spans, clear_traces
 
 
 # Page configuration
@@ -250,6 +251,7 @@ def main():
     if submit and question.strip():
         with st.spinner("Processing with privacy protection..."):
             try:
+                clear_traces()  # Clear previous traces
                 result = run_agentic_rag(question.strip())
                 
                 # Display answer
@@ -258,6 +260,27 @@ def main():
                 
                 # Display privacy audit
                 display_privacy_audit(result["privacy_audit"])
+                
+                # Display LLM Traces
+                with st.expander("📊 LLM Traces (OpenLLMetry)", expanded=False):
+                    llm_spans = get_llm_spans()
+                    if llm_spans:
+                        for span in llm_spans:
+                            st.markdown(f"**{span['name']}**")
+                            cols = st.columns(4)
+                            with cols[0]:
+                                st.caption(f"Model: {span.get('llm_model', 'N/A')}")
+                            with cols[1]:
+                                st.caption(f"Provider: {span.get('llm_provider', 'N/A')}")
+                            with cols[2]:
+                                st.caption(f"Tokens: {span.get('input_tokens', 0)} in / {span.get('output_tokens', 0)} out")
+                            with cols[3]:
+                                st.caption(f"Duration: {span.get('duration_ms', 0):.0f}ms" if span.get('duration_ms') else "Duration: N/A")
+                            if span.get("attributes"):
+                                st.json(span["attributes"])
+                            st.markdown("---")
+                    else:
+                        st.caption("No LLM spans captured yet. Run a query first.")
                 
             except Exception as e:
                 st.error(f"Error: {str(e)}")

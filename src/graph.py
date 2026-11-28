@@ -18,10 +18,11 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
+from .trace_capture import get_traces, clear_traces, get_llm_spans
 import openlit
 from opentelemetry import trace
 
-openlit.init()
+openlit.init(disable_metrics=True, disable_events=True, capture_message_content=False)
 tracer = trace.get_tracer(__name__)
 
 # Load environment variables from .env file
