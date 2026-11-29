@@ -5,6 +5,7 @@ Features:
 - Query input
 - Restored answer display
 - Collapsible Privacy Audit panel showing PII masking details
+- Document ingestion via file upload
 """
 
 import re
@@ -20,9 +21,10 @@ load_dotenv()
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
-from src.graph import run_agentic_rag
-from src.config_loader import config
-from src.trace_capture import get_llm_spans, clear_traces
+from src.graph import run_agentic_rag, reset_bm25_retriever
+from src.config_loader import config, reload_config
+from src.trace_capture import get_llm_spans, clear_traces, get_buffer_stats
+from src.ingest import main as run_ingestion
 
 
 # Page configuration
@@ -180,7 +182,7 @@ def main():
     # Sidebar info
     with st.sidebar:
         st.markdown("### System Status")
-        
+
         # Check Ollama
         try:
             import requests
@@ -190,14 +192,14 @@ def main():
                 st.success("✅ Ollama running")
                 models = response.json().get("models", [])
                 model_names = [m["name"] for m in models]
-                
+
                 # Check local LLM model from config
                 local_llm_model = config.local_llm_model
                 if local_llm_model in model_names:
                     st.success(f"✅ {local_llm_model} available")
                 else:
                     st.warning(f"⚠️ {local_llm_model} not pulled")
-                
+
                 # Check embedding model from config
                 embedding_model = config.retrieval_embedding_model
                 if any(re.match(rf"^{re.escape(embedding_model)}(:|$)", m) for m in model_names):
@@ -208,7 +210,13 @@ def main():
                 st.error("❌ Ollama not responding")
         except:
             st.error("❌ Ollama not running")
-        
+
+            st.markdown("---")
+            # Trace buffer monitoring
+            buffer_stats = get_buffer_stats()
+            st.markdown("### 📊 Trace Buffer")
+            st.caption(f"Size: {buffer_stats['current_size']}/{buffer_stats['max_size']} ({buffer_stats['usage_percent']}%)")
+
         st.markdown("---")
         # Determine cloud provider from config priority
         cloud_provider = "Unknown"
@@ -229,6 +237,56 @@ def main():
         - **Orchestration**: LangGraph
         - **UI**: Streamlit
         """)
+        
+        st.markdown("---")
+        st.markdown("### ⚙️ Configuration")
+        if st.button("🔄 Reload Config", use_container_width=True, help="Reload config.json without restarting the app"):
+            reload_config()
+            st.success("✅ Configuration reloaded!")
+            st.rerun()
+
+        st.markdown("---")
+        st.markdown("### 📄 Document Ingestion")
+        
+        # File uploader
+        uploaded_files = st.file_uploader(
+            "Upload PDF documents",
+            type=["pdf"],
+            accept_multiple_files=True,
+            help="Upload one or more PDF files to add to the knowledge base"
+        )
+        
+        if uploaded_files:
+            # Save uploaded files to data directory
+            data_dir = config.data_dir
+            data_dir.mkdir(exist_ok=True)
+            
+            for uploaded_file in uploaded_files:
+                file_path = data_dir / uploaded_file.name
+                with open(file_path, "wb") as f:
+                    f.write(uploaded_file.getbuffer())
+                st.success(f"Saved: {uploaded_file.name}")
+            
+            # Ingest button
+            if st.button("🔄 Ingest Documents", type="primary", use_container_width=True):
+                with st.spinner("Ingesting documents... This may take a moment."):
+                    try:
+                        # Run ingestion
+                        run_ingestion()
+                        # Reset BM25 cache so new documents are searchable immediately
+                        reset_bm25_retriever()
+                        st.success("✅ Ingestion complete! Vector database updated.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Ingestion failed: {str(e)}")
+                        st.exception(e)
+        
+        # Show existing documents
+        existing_pdfs = list(config.data_dir.glob("*.pdf")) if config.data_dir.exists() else []
+        if existing_pdfs:
+            st.markdown("**Current documents:**")
+            for pdf in existing_pdfs:
+                st.markdown(f"- {pdf.name}")
     
     # Main query interface
     st.markdown("### Ask a Question")

@@ -11,6 +11,7 @@ from opentelemetry import trace
 
 _trace_buffer: List[Dict[str, Any]] = []
 _buffer_lock = threading.Lock()
+_MAX_BUFFER_SIZE = 1000  # Maximum spans to retain (prevents memory leaks in long-running apps)
 
 
 class InMemorySpanExporter(SpanExporter):
@@ -39,6 +40,9 @@ class InMemorySpanExporter(SpanExporter):
                     ] if span.events else [],
                     "status": str(span.status.status_code) if span.status else "UNSET",
                 })
+                # Trim buffer to prevent memory leaks in long-running applications
+                if len(_trace_buffer) > _MAX_BUFFER_SIZE:
+                    _trace_buffer[:] = _trace_buffer[-_MAX_BUFFER_SIZE:]
         return SpanExportResult.SUCCESS
     
     def shutdown(self) -> None:
@@ -74,3 +78,23 @@ def get_llm_spans() -> List[Dict[str, Any]]:
         s for s in all_spans
         if s.get("llm_model") or s.get("llm_provider") or "llm" in s.get("name", "").lower() or "gen_ai" in s.get("name", "").lower()
     ]
+
+
+def get_buffer_stats() -> Dict[str, Any]:
+    """Get trace buffer statistics for monitoring."""
+    with _buffer_lock:
+        return {
+            "current_size": len(_trace_buffer),
+            "max_size": _MAX_BUFFER_SIZE,
+            "usage_percent": round(len(_trace_buffer) / _MAX_BUFFER_SIZE * 100, 1) if _MAX_BUFFER_SIZE > 0 else 0,
+        }
+
+
+def set_max_buffer_size(size: int) -> None:
+    """Configure maximum trace buffer size (minimum 100)."""
+    global _MAX_BUFFER_SIZE
+    _MAX_BUFFER_SIZE = max(100, size)
+    # Trim if current buffer exceeds new limit
+    with _buffer_lock:
+        if len(_trace_buffer) > _MAX_BUFFER_SIZE:
+            _trace_buffer[:] = _trace_buffer[-_MAX_BUFFER_SIZE:]

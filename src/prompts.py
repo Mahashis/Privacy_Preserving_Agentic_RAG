@@ -8,11 +8,12 @@ Contains system and user prompt templates for:
 """
 
 # Prompt for query expansion - split complex question into focused sub-queries
-QUERY_EXPANSION_PROMPT = """Split this question into 2-3 focused search queries. 
+QUERY_EXPANSION_PROMPT = """Split this question into focused search queries.
 Rules:
-1. If the question asks about a specific person's compensation, leave, or transfer, create a query with their name and the specific facts needed.
-2. ALWAYS include at least one "step-back" policy query that completely removes the person's name and searches for the general company-wide rule, policy, or schedule
-Return JSON array only.
+1. If the question asks about specific people, cases, or entities, create ONE query per entity/case with their name/ID and the specific facts needed.
+2. ALWAYS include at least one "step-back" policy query that completely removes all specific names/IDs and searches for the general company-wide rule, policy, or schedule.
+3. Return 3-5 queries total (1 per entity/case + 1 generic policy query; max 5).
+4. Return JSON array only.
 
 Question: {question}
 
@@ -82,3 +83,43 @@ Masked Answer: {masked_answer}
 PII Mapping: {pii_map}
 
 Restored Answer:"""
+
+
+# Prompt for retrieval grading - LLM judges if retrieved context is sufficient
+GRADE_RETRIEVAL_PROMPT = """You are a retrieval grader. Does the retrieved context contain enough information to answer the question?
+Answer only "yes" or "no".
+
+Question: {question}
+Context: {context}
+
+Answer (yes/no):"""
+
+
+# Prompt for query routing - LLM classifies query as local or cloud
+ROUTE_QUERY_PROMPT = """Classify this query. Answer only "local" or "cloud".
+
+- "local": Simple factual lookup from provided context (e.g., "What is the RSU vesting policy?")
+- "cloud": Complex multi-hop reasoning or math (e.g., "Calculate Elena's bonus + vesting schedule")
+
+Question: {question}
+
+Answer (local/cloud):"""
+
+
+# Prompt for query rewriting - LLM broadens search queries when retrieval is insufficient
+REWRITE_QUERY_PROMPT = """The previous search did not find sufficient information. Rewrite the search queries to be broader and more inclusive.
+Return a JSON array of 2-3 search queries.
+
+Original Question: {question}
+Previous Queries: {search_queries}
+
+New Queries (JSON array):"""
+
+
+# Prompt for local-only answer - LLM answers directly without cloud
+LOCAL_ANSWER_PROMPT = """Answer the question based only on the provided context. Be concise.
+
+Question: {question}
+Context: {context}
+
+Answer:"""

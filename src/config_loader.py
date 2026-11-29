@@ -4,8 +4,11 @@ Loads settings from config.json at the project root.
 """
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict
+
+logger = logging.getLogger(__name__)
 
 
 class Config:
@@ -117,6 +120,13 @@ class Config:
     @property
     def expansion_top_k(self) -> int:
         return self.get("retrieval.expansion_top_k", 4)
+
+
+def reload_config() -> None:
+    """Reload configuration from config.json - useful for hot-reloading without restart."""
+    global config
+    config = Config()
+    logger.info("Configuration reloaded from config.json")
 
 
 # Global config instance
