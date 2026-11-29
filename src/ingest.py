@@ -13,7 +13,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_ollama import OllamaEmbeddings
 from langchain_community.vectorstores import Chroma
 
-from config_loader import config
+from .config_loader import config
 
 
 def load_pdfs(data_dir: Path) -> List:

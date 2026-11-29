@@ -74,6 +74,13 @@ class AgentState(TypedDict):
 _bm25_retriever = None
 
 
+def reset_bm25_retriever() -> None:
+    """Reset the cached BM25 retriever - call after document ingestion to rebuild index."""
+    global _bm25_retriever
+    _bm25_retriever = None
+    logger.info("BM25 retriever cache cleared - will rebuild on next query")
+
+
 def get_vectorstore():
     """Get or create the ChromaDB vector store."""
     embeddings = OllamaEmbeddings(model=config.retrieval_embedding_model)
